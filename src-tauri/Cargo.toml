@@ -1,6 +1,6 @@
 [package]
 name = "hq-app"
-version = "0.3.2"
+version = "0.4.0"
 description = "A lightweight macOS menu bar app that scans local npm/Docker dev ports, with pin, rename, remove, and one-click open in browser"
 authors = ["Gooliya <gooliya.dev@gmail.com>"]
 edition = "2021"
@@ -29,3 +29,9 @@ regex = "1"
 window-vibrancy = "0.5"
 tauri-plugin-updater = "2.11.0"
 tauri-plugin-process = "2.3.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14.10", features = ["pem", "x509-parser", "crypto", "ring"] }
+time = "0.3.55"
+httparse = "1.10.1"
