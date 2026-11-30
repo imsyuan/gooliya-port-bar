@@ -1,7 +1,13 @@
+pub mod ca;
+pub mod proxy;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{menu::{Menu, MenuItem}, tray::TrayIconEvent, Manager, PhysicalPosition};
 use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
 
@@ -14,7 +20,21 @@ pub struct PortEntry {
     pub pid: u32,
     pub uptime_seconds: u64,
     pub is_idle: bool,
+    /// docker 項目所屬 runtime 的 socket 絕對路徑；非 docker 項目為 None。
+    #[serde(default)]
+    pub docker_host: Option<String>,
 }
+
+/// `get_ports` 的回傳：埠列表，加上 docker 偵測的警告（若有）。
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ScanResponse {
+    pub ports: Vec<PortEntry>,
+    pub docker_warning: Option<String>,
+}
+
+const DOCKER_UNREACHABLE_WARNING: &str =
+    "Docker is installed but no running runtime could be reached.";
+const DOCKER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A service is flagged as idle once it has been running longer than this
 /// many seconds (4 hours). Hard-coded on purpose — see design.md decision
@@ -122,39 +142,185 @@ fn parse_docker_host_ports(ports: &str) -> Vec<u16> {
     out
 }
 
-/// Returns `(container_name, host_port, status)` for every published host port
-/// of every running container, straight from `docker ps` — independent of which
-/// runtime (Docker Desktop / OrbStack / Colima / Podman) owns the listening
-/// socket, so we no longer depend on the `lsof` process name.
-/// `status` is docker's raw `Status` string (e.g. "Up 3 hours").
-fn list_docker_ports() -> Vec<(String, u16, String)> {
+/// `docker ps` 的一列已發布埠：`(container_name, host_port, status)`。
+/// `status` 是 docker 原始的 `Status` 字串（例如 "Up 3 hours"）。
+type DockerRow = (String, u16, String);
+
+/// 某個 runtime socket 上偵測到的容器埠。
+#[derive(Debug, Clone, PartialEq)]
+struct DockerPort {
+    name: String,
+    port: u16,
+    status: String,
+    /// 回報這筆資料的 socket（canonicalize 後的絕對路徑）。
+    host: String,
+}
+
+/// 每個 socket 的探測結果；`None` 代表連不上、逾時或非零結束碼。
+type SocketProbeResult = (PathBuf, Option<Vec<DockerRow>>);
+
+/// 解析 `docker context ls --format json`（每行一個 JSON 物件）中
+/// `unix://` 開頭的 DockerEndpoint；tcp、ssh、缺欄位或格式錯誤的行一律忽略。
+fn parse_context_unix_sockets(output: &str) -> Vec<PathBuf> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+        .filter_map(|v| {
+            v.get("DockerEndpoint")?
+                .as_str()?
+                .strip_prefix("unix://")
+                .map(PathBuf::from)
+        })
+        .collect()
+}
+
+/// 已知 runtime 的固定 socket 路徑：OrbStack、Docker Desktop、
+/// `/var/run/docker.sock`、Colima、Podman。
+fn well_known_socket_paths(home: &str) -> Vec<PathBuf> {
+    vec![
+        PathBuf::from(format!("{home}/.orbstack/run/docker.sock")),
+        PathBuf::from(format!("{home}/.docker/run/docker.sock")),
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from(format!("{home}/.colima/default/docker.sock")),
+        PathBuf::from(format!(
+            "{home}/.local/share/containers/podman/machine/podman.sock"
+        )),
+    ]
+}
+
+/// 只保留檔案存在的候選，並以 canonicalize 後的真實路徑去重（保留先出現者）。
+/// 例如 `/var/run/docker.sock` 常是指向 OrbStack socket 的 symlink。
+fn existing_unique_sockets(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    candidates
+        .into_iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .filter(|p| seen.insert(p.clone()))
+        .collect()
+}
+
+/// 執行 docker CLI 並限時；逾時、無法啟動或非零結束碼都回傳 None。
+fn run_docker(args: Vec<String>) -> Option<String> {
     let bin = docker_bin();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = Command::new(bin)
-            .args(["ps", "--format", "{{.Names}}\t{{.Ports}}\t{{.Status}}"])
-            .output();
-        let _ = tx.send(result);
+        let _ = tx.send(Command::new(bin).args(args).output());
     });
-    let Some(output) = rx
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .ok()
-        .and_then(|r| r.ok())
-    else {
-        return vec![];
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut results = Vec::new();
+    let output = rx.recv_timeout(DOCKER_PROBE_TIMEOUT).ok()?.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// 解析 `docker ps --format '{{.Names}}\t{{.Ports}}\t{{.Status}}'` 的輸出。
+fn parse_docker_ps_rows(stdout: &str) -> Vec<DockerRow> {
+    let mut rows = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.splitn(3, '\t').collect();
         if parts.len() != 3 {
             continue;
         }
         for port in parse_docker_host_ports(parts[1]) {
-            results.push((parts[0].to_string(), port, parts[2].to_string()));
+            rows.push((parts[0].to_string(), port, parts[2].to_string()));
         }
     }
-    results
+    rows
+}
+
+/// 對單一 socket 執行 `docker -H unix://<socket> ps`。
+fn probe_docker_socket(socket: &Path) -> Option<Vec<DockerRow>> {
+    let stdout = run_docker(vec![
+        "-H".to_string(),
+        format!("unix://{}", socket.display()),
+        "ps".to_string(),
+        "--format".to_string(),
+        "{{.Names}}\t{{.Ports}}\t{{.Status}}".to_string(),
+    ])?;
+    Some(parse_docker_ps_rows(&stdout))
+}
+
+/// 並行探測所有 socket，共用同一個 deadline，所以總耗時以 `timeout` 為上限
+/// 而不是各 socket 逾時相加。單一 socket 失敗只讓該 socket 的結果為 None。
+fn probe_sockets<F>(sockets: &[PathBuf], timeout: Duration, probe: F) -> Vec<SocketProbeResult>
+where
+    F: Fn(&Path) -> Option<Vec<DockerRow>> + Send + Sync + 'static,
+{
+    let probe = Arc::new(probe);
+    let pending: Vec<_> = sockets
+        .iter()
+        .map(|socket| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let probe = Arc::clone(&probe);
+            let path = socket.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(probe(&path));
+            });
+            (socket.clone(), rx)
+        })
+        .collect();
+    let deadline = Instant::now() + timeout;
+    pending
+        .into_iter()
+        .map(|(socket, rx)| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            (socket, rx.recv_timeout(remaining).ok().flatten())
+        })
+        .collect()
+}
+
+/// 合併多個 socket 的結果，以埠號去重（先出現者保留），並記錄所屬 socket。
+fn merge_docker_results(results: Vec<SocketProbeResult>) -> Vec<DockerPort> {
+    let mut seen: HashSet<u16> = HashSet::new();
+    let mut merged = Vec::new();
+    for (socket, rows) in results {
+        for (name, port, status) in rows.unwrap_or_default() {
+            if seen.insert(port) {
+                merged.push(DockerPort {
+                    name,
+                    port,
+                    status,
+                    host: socket.display().to_string(),
+                });
+            }
+        }
+    }
+    merged
+}
+
+/// 至少有一個 socket 檔案存在、且全部探測失敗時才回傳警告；
+/// 沒有任何 socket（沒裝 docker runtime）或有任一個成功回應都不警告。
+fn docker_warning_for(results: &[SocketProbeResult]) -> Option<String> {
+    if !results.is_empty() && results.iter().all(|(_, rows)| rows.is_none()) {
+        Some(DOCKER_UNREACHABLE_WARNING.to_string())
+    } else {
+        None
+    }
+}
+
+/// 蒐集所有本機 docker socket：`docker context ls` 的 unix endpoint ∪ 固定路徑。
+/// context 列表失敗時只用固定路徑。
+fn candidate_docker_sockets() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut candidates = run_docker(vec![
+        "context".to_string(),
+        "ls".to_string(),
+        "--format".to_string(),
+        "json".to_string(),
+    ])
+    .map(|out| parse_context_unix_sockets(&out))
+    .unwrap_or_default();
+    candidates.extend(well_known_socket_paths(&home));
+    existing_unique_sockets(candidates)
+}
+
+/// 回傳所有可連線 runtime 上每個容器的已發布埠，以及連不上時的警告。
+/// 不依賴 docker CLI 的 current context，也不依賴 `lsof` 的行程名。
+fn list_docker_ports() -> (Vec<DockerPort>, Option<String>) {
+    let sockets = candidate_docker_sockets();
+    let results = probe_sockets(&sockets, DOCKER_PROBE_TIMEOUT, probe_docker_socket);
+    let warning = docker_warning_for(&results);
+    (merge_docker_results(results), warning)
 }
 
 /// Parses a docker `Status` string (e.g. "Up 3 hours", "Up 2 days",
@@ -232,12 +398,19 @@ pub fn scan_ports_checked() -> Result<Vec<PortEntry>, String> {
 }
 
 pub fn scan_ports() -> Vec<PortEntry> {
+    scan_ports_with_status().ports
+}
+
+/// 與 `scan_ports` 相同的掃描，另外帶回 docker 偵測的警告（供 GUI 顯示）。
+pub fn scan_ports_with_status() -> ScanResponse {
     let output = match Command::new("/usr/sbin/lsof")
         .args(["-i", "-P", "-n"])
         .output()
     {
         Ok(o) => o,
-        Err(_) => return vec![],
+        Err(_) => {
+            return ScanResponse { ports: vec![], docker_warning: None };
+        }
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -301,33 +474,36 @@ pub fn scan_ports() -> Vec<PortEntry> {
                 pid,
                 uptime_seconds,
                 is_idle,
+                docker_host: None,
             });
         }
     }
 
-    for (container_name, port, status) in list_docker_ports() {
-        if !seen_ports.insert(port) {
+    let (docker_ports, docker_warning) = list_docker_ports();
+    for container in docker_ports {
+        if !seen_ports.insert(container.port) {
             continue;
         }
-        let uptime_seconds = parse_docker_uptime_seconds(&status);
+        let uptime_seconds = parse_docker_uptime_seconds(&container.status);
         results.push(PortEntry {
-            port,
+            port: container.port,
             port_type: "docker".to_string(),
-            project: container_name,
+            project: container.name,
             cmd: "docker container".to_string(),
             pid: 0,
             uptime_seconds,
             is_idle: is_idle_from_uptime(uptime_seconds),
+            docker_host: Some(container.host),
         });
     }
 
     results.sort_by_key(|e| e.port);
-    results
+    ScanResponse { ports: results, docker_warning }
 }
 
 #[tauri::command]
-async fn get_ports() -> Result<Vec<PortEntry>, String> {
-    Ok(scan_ports())
+async fn get_ports() -> Result<ScanResponse, String> {
+    Ok(scan_ports_with_status())
 }
 
 fn find_pid_for_port(port: u16) -> Option<u32> {
@@ -339,7 +515,25 @@ fn find_pid_for_port(port: u16) -> Option<u32> {
     stdout.lines().next()?.trim().parse::<u32>().ok()
 }
 
-fn kill_port_impl(port: u16, port_type: &str, project: &str) -> Result<(), String> {
+/// 組出 `docker stop` 的參數；有 `docker_host` 時以 `-H unix://<socket>`
+/// 對容器所屬的 runtime 下指令，沒有時沿用 CLI 預設行為。
+fn docker_stop_args(project: &str, docker_host: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(host) = docker_host {
+        args.push("-H".to_string());
+        args.push(format!("unix://{host}"));
+    }
+    args.push("stop".to_string());
+    args.push(project.to_string());
+    args
+}
+
+fn kill_port_impl(
+    port: u16,
+    port_type: &str,
+    project: &str,
+    docker_host: Option<&str>,
+) -> Result<(), String> {
     match port_type {
         "npm" => {
             let pid = find_pid_for_port(port)
@@ -359,7 +553,7 @@ fn kill_port_impl(port: u16, port_type: &str, project: &str) -> Result<(), Strin
                 return Err("Container name not found; can't stop the service".to_string());
             }
             let output = Command::new(docker_bin())
-                .args(["stop", project])
+                .args(docker_stop_args(project, docker_host))
                 .output()
                 .map_err(|e| e.to_string())?;
             if output.status.success() {
@@ -378,8 +572,13 @@ fn kill_port_impl(port: u16, port_type: &str, project: &str) -> Result<(), Strin
 }
 
 #[tauri::command]
-async fn kill_port(port: u16, port_type: String, project: String) -> Result<(), String> {
-    kill_port_impl(port, &port_type, &project)
+async fn kill_port(
+    port: u16,
+    port_type: String,
+    project: String,
+    docker_host: Option<String>,
+) -> Result<(), String> {
+    kill_port_impl(port, &port_type, &project, docker_host.as_deref())
 }
 
 #[tauri::command]
@@ -416,6 +615,31 @@ fn save_prefs(app: tauri::AppHandle, prefs: HashMap<String, PortPref>) -> Result
     Ok(())
 }
 
+#[tauri::command]
+async fn proxy_sync(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Arc<proxy::ProxyManager>>,
+    routes: Vec<proxy::Route>,
+) -> Result<proxy::ProxyStatus, String> {
+    proxy::replace_routes(&state.routes(), &routes);
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(state.ensure_started(&dir).await)
+}
+
+#[tauri::command]
+async fn proxy_status(
+    state: tauri::State<'_, Arc<proxy::ProxyManager>>,
+) -> Result<proxy::ProxyStatus, String> {
+    Ok(state.status().await)
+}
+
+#[tauri::command]
+async fn proxy_trust_ca(
+    state: tauri::State<'_, Arc<proxy::ProxyManager>>,
+) -> Result<proxy::ProxyStatus, String> {
+    state.trust_ca().await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -434,6 +658,14 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
+            let proxy_manager = Arc::new(proxy::ProxyManager::new());
+            app.manage(proxy_manager.clone());
+            if let Ok(dir) = app.path().app_data_dir() {
+                tauri::async_runtime::spawn(async move {
+                    proxy_manager.ensure_started(&dir).await;
+                });
+            }
+
             #[cfg(target_os = "macos")]
             {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -505,7 +737,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_ports, get_prefs, save_prefs, quit_app, kill_port
+            get_ports, get_prefs, save_prefs, quit_app, kill_port,
+            proxy_sync, proxy_status, proxy_trust_ca
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -535,9 +768,9 @@ mod tests {
     #[test]
     fn test_dedup_and_sort() {
         let mut entries = vec![
-            PortEntry { port: 5173, port_type: "npm".into(), project: "a".into(), cmd: "vite dev".into(), pid: 1, uptime_seconds: 0, is_idle: false },
-            PortEntry { port: 3000, port_type: "npm".into(), project: "b".into(), cmd: "next dev".into(), pid: 2, uptime_seconds: 0, is_idle: false },
-            PortEntry { port: 5173, port_type: "npm".into(), project: "dup".into(), cmd: "vite dev".into(), pid: 3, uptime_seconds: 0, is_idle: false },
+            PortEntry { port: 5173, port_type: "npm".into(), project: "a".into(), cmd: "vite dev".into(), pid: 1, uptime_seconds: 0, is_idle: false, docker_host: None },
+            PortEntry { port: 3000, port_type: "npm".into(), project: "b".into(), cmd: "next dev".into(), pid: 2, uptime_seconds: 0, is_idle: false, docker_host: None },
+            PortEntry { port: 5173, port_type: "npm".into(), project: "dup".into(), cmd: "vite dev".into(), pid: 3, uptime_seconds: 0, is_idle: false, docker_host: None },
         ];
 
         let mut seen: HashSet<u16> = HashSet::new();
@@ -575,13 +808,13 @@ mod tests {
 
     #[test]
     fn test_kill_port_impl_npm_missing_target_returns_error() {
-        let result = kill_port_impl(free_port(), "npm", "");
+        let result = kill_port_impl(free_port(), "npm", "", None);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_kill_port_impl_docker_missing_project_returns_error() {
-        let result = kill_port_impl(3000, "docker", "");
+        let result = kill_port_impl(3000, "docker", "", None);
         assert!(result.is_err());
     }
 
@@ -589,13 +822,13 @@ mod tests {
     fn test_kill_port_impl_docker_nonexistent_container_returns_error() {
         // Uses a name that cannot collide with a real container, so this never
         // touches an actual running container even if docker is installed.
-        let result = kill_port_impl(3000, "docker", "kill-port-service-test-nonexistent-container-xyz");
+        let result = kill_port_impl(3000, "docker", "kill-port-service-test-nonexistent-container-xyz", None);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_kill_port_impl_unsupported_type_returns_error() {
-        let result = kill_port_impl(3000, "unknown", "");
+        let result = kill_port_impl(3000, "unknown", "", None);
         assert!(result.is_err());
     }
 
@@ -676,5 +909,140 @@ mod tests {
     #[test]
     fn test_scan_ports_checked_returns_ok_when_lsof_present() {
         assert!(scan_ports_checked().is_ok());
+    }
+
+    #[test]
+    fn test_parse_context_unix_sockets_filters_endpoints() {
+        let out = [
+            r#"{"Name":"orbstack","DockerEndpoint":"unix:///Users/u/.orbstack/run/docker.sock"}"#,
+            r#"{"Name":"remote","DockerEndpoint":"tcp://10.0.0.5:2376"}"#,
+            r#"{"Name":"ssh","DockerEndpoint":"ssh://user@host"}"#,
+            r#"{"Name":"nofield"}"#,
+            "not json at all",
+            r#"{"Name":"desktop-linux","DockerEndpoint":"unix:///Users/u/.docker/run/docker.sock"}"#,
+        ]
+        .join("\n");
+        assert_eq!(
+            parse_context_unix_sockets(&out),
+            vec![
+                PathBuf::from("/Users/u/.orbstack/run/docker.sock"),
+                PathBuf::from("/Users/u/.docker/run/docker.sock"),
+            ]
+        );
+        assert_eq!(parse_context_unix_sockets(""), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn test_existing_unique_sockets_dedups_symlinks_and_drops_missing() {
+        let dir = std::env::temp_dir().join(format!("pb-sock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("orb.sock");
+        fs::write(&real, "").unwrap();
+        let link = dir.join("var-run.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let other = dir.join("desktop.sock");
+        fs::write(&other, "").unwrap();
+        let missing = dir.join("colima.sock");
+
+        let got = existing_unique_sockets(vec![real.clone(), link, other.clone(), missing]);
+        let expected = vec![
+            fs::canonicalize(&real).unwrap(),
+            fs::canonicalize(&other).unwrap(),
+        ];
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(got, expected);
+    }
+
+    fn rows(items: &[(&str, u16)]) -> Vec<DockerRow> {
+        items
+            .iter()
+            .map(|(n, p)| (n.to_string(), *p, "Up 1 hour".to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_probe_sockets_isolates_failures_and_bounds_total_time() {
+        let sockets = vec![
+            PathBuf::from("/ok.sock"),
+            PathBuf::from("/slow.sock"),
+            PathBuf::from("/fail.sock"),
+        ];
+        let started = Instant::now();
+        let results = probe_sockets(&sockets, Duration::from_millis(300), |p| {
+            match p.to_str().unwrap() {
+                "/ok.sock" => Some(rows(&[("a", 3101)])),
+                "/slow.sock" => {
+                    std::thread::sleep(Duration::from_secs(5));
+                    Some(rows(&[("slow", 1)]))
+                }
+                _ => None,
+            }
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].1, Some(rows(&[("a", 3101)])));
+        assert_eq!(results[1].1, None);
+        assert_eq!(results[2].1, None);
+    }
+
+    #[test]
+    fn test_merge_docker_results_dedups_by_port_and_records_host() {
+        let results = vec![
+            (PathBuf::from("/orb.sock"), Some(rows(&[("erp", 3101), ("odoo", 8069)]))),
+            (PathBuf::from("/desktop.sock"), Some(rows(&[("dup", 3101), ("web", 8080)]))),
+            (PathBuf::from("/dead.sock"), None),
+        ];
+        let merged = merge_docker_results(results);
+        let view: Vec<(&str, u16, &str)> = merged
+            .iter()
+            .map(|d| (d.name.as_str(), d.port, d.host.as_str()))
+            .collect();
+        assert_eq!(
+            view,
+            vec![
+                ("erp", 3101, "/orb.sock"),
+                ("odoo", 8069, "/orb.sock"),
+                ("web", 8080, "/desktop.sock"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_docker_warning_for_conditions() {
+        let dead = (PathBuf::from("/dead.sock"), None);
+        let empty_ok = (PathBuf::from("/orb.sock"), Some(vec![]));
+        // 只有死 socket → 警告
+        assert_eq!(
+            docker_warning_for(&[dead.clone()]),
+            Some(DOCKER_UNREACHABLE_WARNING.to_string())
+        );
+        // 沒有任何 socket → 不警告
+        assert_eq!(docker_warning_for(&[]), None);
+        // 有一個成功（即使零容器）→ 不警告
+        assert_eq!(docker_warning_for(&[dead, empty_ok]), None);
+    }
+
+    #[test]
+    fn test_docker_stop_args_with_and_without_host() {
+        assert_eq!(
+            docker_stop_args("erp", Some("/Users/u/.orbstack/run/docker.sock")),
+            vec!["-H", "unix:///Users/u/.orbstack/run/docker.sock", "stop", "erp"]
+        );
+        assert_eq!(docker_stop_args("erp", None), vec!["stop", "erp"]);
+    }
+
+    #[test]
+    fn test_well_known_socket_paths_cover_runtimes() {
+        let paths = well_known_socket_paths("/Users/u");
+        for expected in [
+            "/Users/u/.orbstack/run/docker.sock",
+            "/Users/u/.docker/run/docker.sock",
+            "/var/run/docker.sock",
+            "/Users/u/.colima/default/docker.sock",
+            "/Users/u/.local/share/containers/podman/machine/podman.sock",
+        ] {
+            assert!(paths.contains(&PathBuf::from(expected)), "missing {expected}");
+        }
     }
 }

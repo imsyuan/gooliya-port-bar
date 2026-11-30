@@ -8,6 +8,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { LogicalSize } from '@tauri-apps/api/dpi';
   import { onMount } from 'svelte';
+  import { slugifyHostname, findHostnameConflict, assignHostnames, entryUrl } from '$lib/hostname';
 
   interface PortEntry {
     port: number;
@@ -17,6 +18,19 @@
     pid: number;
     uptime_seconds: number;
     is_idle: boolean;
+    docker_host?: string | null;
+  }
+
+  interface ProxyStatus {
+    running: boolean;
+    https: boolean;
+    trusted: boolean;
+    error: string | null;
+  }
+
+  interface ScanResponse {
+    ports: PortEntry[];
+    docker_warning: string | null;
   }
 
   function formatUptime(seconds: number): string {
@@ -62,8 +76,15 @@
   let prefs = $state<Record<string, PortPref>>({});
   let portsLoading = $state(false);
   let scanError = $state(false);
+  let dockerWarning = $state<string | null>(null);
   let editingPort = $state<number | null>(null);
   let editingValue = $state('');
+  let nameError = $state<{ port: number; message: string } | null>(null);
+  let proxyStatus = $state<ProxyStatus>({ running: false, https: false, trusted: false, error: null });
+  let trustDismissed = $state(false);
+  let trustError = $state<string | null>(null);
+  let copiedPort = $state<number | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   let autostart = $state(false);
   let autostartLoading = $state(false);
   let confirmingRemove = $state<number | null>(null);
@@ -114,20 +135,52 @@
     // not just after a port scan (pin/rename reorder the list too)
     portsLoading;
     scanError;
+    dockerWarning;
     displayPorts;
     removeError;
+    nameError;
+    proxyStatus;
+    trustDismissed;
+    trustError;
     updateState; // the update banner above the header changes the height
     updateInfo;
     fitWindow();
   });
 
+  // Every port gets a `<hostname>.localhost` route: custom name, else project
+  // name, else the port number. Named ports stay routed while stopped so they
+  // answer 502 "Nothing is listening" instead of 404.
+  let hostnames = $derived(assignHostnames(rawPorts, prefs));
+
+  // Keep the proxy's route table in sync with the hostnames.
+  $effect(() => {
+    const routes = [...hostnames].map(([port, hostname]) => ({ hostname, port }));
+    invoke<ProxyStatus>('proxy_sync', { routes })
+      .then(status => { proxyStatus = status; })
+      .catch(() => {});
+  });
+
+  let hasRoutes = $derived(hostnames.size > 0);
+
+  async function trustCertificate() {
+    trustError = null;
+    try {
+      proxyStatus = await invoke<ProxyStatus>('proxy_trust_ca');
+    } catch (e) {
+      trustError = String(e);
+    }
+  }
+
   async function loadPorts() {
     portsLoading = true;
     scanError = false;
     try {
-      rawPorts = await invoke<PortEntry[]>('get_ports');
+      const res = await invoke<ScanResponse>('get_ports');
+      rawPorts = res.ports;
+      dockerWarning = res.docker_warning;
     } catch {
       rawPorts = [];
+      dockerWarning = null;
       scanError = true;
     } finally {
       portsLoading = false;
@@ -166,7 +219,7 @@
     removingPort = entry.port;
     removeError = null;
     try {
-      await invoke('kill_port', { port: entry.port, portType: entry.port_type, project: entry.project });
+      await invoke('kill_port', { port: entry.port, portType: entry.port_type, project: entry.project, dockerHost: entry.docker_host ?? null });
     } catch (e) {
       removeError = { port: entry.port, message: String(e) };
     } finally {
@@ -191,7 +244,7 @@
     removeAllError = null;
     const targets = displayPorts;
     const results = await Promise.allSettled(
-      targets.map(entry => invoke('kill_port', { port: entry.port, portType: entry.port_type, project: entry.project }))
+      targets.map(entry => invoke('kill_port', { port: entry.port, portType: entry.port_type, project: entry.project, dockerHost: entry.docker_host ?? null }))
     );
     const failedCount = results.filter(r => r.status === 'rejected').length;
     removingAll = false;
@@ -204,6 +257,7 @@
   }
 
   function startEdit(entry: DisplayEntry) {
+    nameError = null;
     editingPort = entry.port;
     editingValue = entry.displayName;
   }
@@ -212,6 +266,12 @@
     const key = String(port);
     const current = prefs[key] ?? { pinned: false };
     const trimmed = editingValue.trim();
+    if (findHostnameConflict(prefs, key, trimmed) !== null) {
+      nameError = { port, message: `"${slugifyHostname(trimmed)}.localhost" is already used by another port` };
+      editingPort = null;
+      return;
+    }
+    nameError = null;
     prefs = { ...prefs, [key]: { ...current, custom_name: trimmed || undefined } };
     editingPort = null;
     await savePrefs();
@@ -219,8 +279,21 @@
 
   function cancelEdit() { editingPort = null; }
 
-  async function openPort(port: number) {
-    await openUrl(`http://localhost:${port}`);
+  function urlFor(entry: PortEntry): string {
+    return entryUrl(entry.port, hostnames.get(entry.port), proxyStatus);
+  }
+
+  async function openPort(entry: PortEntry) {
+    await openUrl(urlFor(entry));
+  }
+
+  async function copyLink(entry: PortEntry) {
+    try {
+      await navigator.clipboard.writeText(urlFor(entry));
+      copiedPort = entry.port;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => (copiedPort = null), 1500);
+    } catch {}
   }
 
   async function openHomepage() {
@@ -333,6 +406,21 @@
     </div>
   {/if}
 
+  {#if hasRoutes && proxyStatus.error}
+    <div class="proxy-note" role="status">
+      Named links unavailable — using localhost ports. {proxyStatus.error}
+    </div>
+  {:else if hasRoutes && proxyStatus.running && proxyStatus.https && !proxyStatus.trusted && !trustDismissed}
+    <div class="proxy-note" role="status">
+      <span>Trust the local certificate to open named links without warnings.</span>
+      <span class="proxy-note__actions">
+        <button class="proxy-note__btn" onclick={trustCertificate}>Trust</button>
+        <button class="proxy-note__btn muted" onclick={() => (trustDismissed = true)}>Later</button>
+      </span>
+      {#if trustError}<span class="proxy-note__err">{trustError}</span>{/if}
+    </div>
+  {/if}
+
   <header>
     <div class="header-left">
       <span class="logo">⬡</span>
@@ -368,6 +456,9 @@
   </header>
 
   <section>
+    {#if dockerWarning && !portsLoading && !scanError}
+      <div class="docker-warning" role="status">{dockerWarning}</div>
+    {/if}
     {#if portsLoading}
       <div class="state-center">
         <div class="spinner"></div>
@@ -392,7 +483,7 @@
                 </svg>
               </button>
               <div class="port-indicator {entry.port_type} {idleLevel(entry.uptime_seconds)}" title={idleTitle(idleLevel(entry.uptime_seconds))}></div>
-              <button class="port-main" onclick={() => openPort(entry.port)}>
+              <button class="port-main" onclick={() => openPort(entry)}>
                 <div class="port-top">
                   <span class="port-num">:{entry.port}</span>
                   {#if editingPort === entry.port}
@@ -400,6 +491,8 @@
                     <input class="name-input" autofocus bind:value={editingValue}
                       onblur={() => commitEdit(entry.port)}
                       onkeydown={(e) => { if (e.key === 'Enter') commitEdit(entry.port); if (e.key === 'Escape') cancelEdit(); e.stopPropagation(); }}
+                      onkeyup={(e) => e.stopPropagation()}
+                      onkeypress={(e) => e.stopPropagation()}
                       onclick={(e) => e.stopPropagation()}
                     />
                   {:else}
@@ -415,6 +508,17 @@
                   <span class="uptime-pill {idleLevel(entry.uptime_seconds)}">{formatUptime(entry.uptime_seconds)}</span>
                   <span class="pid-pill">PID {entry.pid}</span>
                 </div>
+              </button>
+              <button class="copy-btn" class:copied={copiedPort === entry.port}
+                onclick={(e) => { e.stopPropagation(); copyLink(entry); }}
+                title={urlFor(entry)}
+                aria-label="Copy link"
+              >
+                {#if copiedPort === entry.port}
+                  <svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                {:else}
+                  <svg xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                {/if}
               </button>
               <button class="remove-btn" class:confirming={confirmingRemove === entry.port}
                 disabled={removingPort === entry.port}
@@ -440,6 +544,9 @@
                 <path d="M9 18l6-6-6-6"/>
               </svg>
             </div>
+            {#if nameError?.port === entry.port}
+              <div class="remove-error">{nameError.message}</div>
+            {/if}
             {#if removeError?.port === entry.port}
               <div class="remove-error">{removeError.message}</div>
             {/if}
@@ -675,6 +782,29 @@
   .remove-btn:disabled { opacity: 0.4; cursor: default; }
   .remove-confirm-text { font-size: 10px; font-weight: 600; white-space: nowrap; }
 
+  .copy-btn {
+    display: flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px; border: none; background: none;
+    border-radius: 5px; cursor: pointer; color: rgba(255, 255, 255, 0.2);
+    flex-shrink: 0; transition: color 0.15s, background 0.15s; padding: 0;
+  }
+  .copy-btn:hover { color: rgba(255, 255, 255, 0.7); background: rgba(255, 255, 255, 0.08); }
+  .copy-btn.copied { color: #30d158; }
+
+  .proxy-note {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 6px 10px; padding: 7px 12px; font-size: 10.5px; line-height: 1.4;
+    color: rgba(255, 255, 255, 0.7); background: rgba(255, 159, 10, 0.12);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .proxy-note__actions { display: flex; gap: 6px; }
+  .proxy-note__btn {
+    border: none; border-radius: 5px; padding: 2px 8px; font-size: 10.5px; cursor: pointer;
+    color: #fff; background: rgba(255, 159, 10, 0.5);
+  }
+  .proxy-note__btn.muted { background: rgba(255, 255, 255, 0.1); }
+  .proxy-note__err { flex-basis: 100%; color: #ff453a; }
+
   .remove-error {
     padding: 0 12px 7px 33px;
     font-size: 10px; color: #ff453a;
@@ -686,6 +816,15 @@
   }
   .state-text { font-size: 12px; color: rgba(255, 255, 255, 0.3); }
   .state-text.error { color: #ff453a; }
+  .docker-warning {
+    margin: 6px 12px 0;
+    padding: 6px 10px;
+    border-radius: 8px;
+    font-size: 11px;
+    line-height: 1.35;
+    color: #ff9f0a;
+    background: rgba(255, 159, 10, 0.12);
+  }
   .spinner {
     width: 14px; height: 14px; border: 2px solid rgba(255, 255, 255, 0.1);
     border-top-color: #0a84ff; border-radius: 50%; animation: spin 0.7s linear infinite;
