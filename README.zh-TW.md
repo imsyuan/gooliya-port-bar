@@ -16,6 +16,9 @@ English: [README.md](./README.md) | 日本語: [README.ja.md](./README.ja.md)
 
 - 列出本機所有正在監聽的 port,包含 Node 開發伺服器(`vite`、`astro`、`next`、`tsx`/`ts-node` 等)與 Docker container(Docker Desktop、OrbStack、Colima 等)
 - 點擊 port 項目直接用預設瀏覽器開啟
+- 用名字打開服務:每個項目自動得到一個 `名稱.localhost` 網址(自訂名稱 → 專案名稱 → port 號),由內建 proxy 轉送,只接受自己這台電腦的連線
+- 一鍵複製任一項目的連結
+- 從每一個連得到的 runtime 讀取 Docker container,都連不上時會顯示提示
 - 釘選常用項目,固定在清單最上方
 - 幫任一項目自訂顯示名稱
 - 直接在清單裡移除服務 —— 終止對應的行程(npm/node)或停止 Docker container,執行前有二段式內嵌確認
@@ -27,6 +30,18 @@ English: [README.md](./README.md) | 日本語: [README.ja.md](./README.ja.md)
 - 單一實例執行 —— 重複啟動 app 只會把現有視窗喚醒並取得焦點,不會開出重複的實例
 
 ## 近期更新
+
+### v0.4.1 · 2026-12-01
+- **修正:** 已經停止的服務不再佔用自訂名稱,可以把同一個名字改給正在執行的服務。
+- **安全性:** 本機憑證除了只允許 `.localhost`,也排除所有 IP 位址,而且只信任用於 TLS。0.4.0 的舊憑證檔會自動刪除。
+- **升級提醒:** 如果在 0.4.0 按過 Trust,請先到「鑰匙圈存取」刪除 Gooliya Port Bar Local CA,再重新信任一次。
+
+### v0.4.0 · 2026-11-30
+- **新增:** 每個服務自動得到一個 `名稱.localhost` 網址。順序是自訂名稱、專案名稱、Port 號碼。
+- **新增:** 443 沒有被佔用時使用 HTTPS 與本機憑證,被佔用時改用 80 的 HTTP。只接受自己這台電腦的連線。
+- **新增:** 每一列都有複製連結按鈕,重複的自訂名稱會被擋下。
+- **變更:** Docker Container 改為從每一個連得到的 runtime 讀取(OrbStack、Docker Desktop、Colima、Podman),都連不上時會顯示提示。
+- **MCP:** MCP server 與 App 共用同一套掃描邏輯,同樣支援多個 Docker runtime。
 
 ### v0.3.2 · 2026-10-05
 - **修正:** Docker container 現在在 OrbStack、Colima、Podman 下也能偵測,不再只支援 Docker Desktop。Port Bar 改為直接讀取 `docker ps`,不再用行程名稱推測。

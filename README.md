@@ -16,6 +16,9 @@ Website: [port-bar.gooliya.com](https://port-bar.gooliya.com/)
 
 - Lists all locally listening ports from Node dev servers (`vite`, `astro`, `next`, `tsx`/`ts-node`, ...) and Docker containers (Docker Desktop, OrbStack, Colima, ...)
 - Click a port to open it in your default browser
+- Opens services by name: every entry gets its own `name.localhost` address (custom name, then project name, then port number), served by a built-in proxy that only accepts connections from your own machine
+- Copy the link of any entry with one click
+- Reads Docker containers from every runtime that can be reached, and tells you when none responds
 - Pin favorites to keep them at the top of the list
 - Rename any entry with a custom label
 - Remove a service directly from the list — kills the underlying process (npm/node) or stops the Docker container, with a two-step inline confirmation before it acts
@@ -27,6 +30,18 @@ Website: [port-bar.gooliya.com](https://port-bar.gooliya.com/)
 - Single-instance — relaunching the app just focuses the existing popover instead of opening a duplicate
 
 ## Recent updates
+
+### v0.4.1 · 2026-12-01
+- **Fix:** A stopped service no longer holds its custom name, so you can give that name to a running service.
+- **Security:** The local certificate authority now excludes every IP address in addition to allowing only `.localhost`, and it is trusted for TLS only. The 0.4.0 certificate files are deleted automatically.
+- **Upgrading:** If you pressed Trust in 0.4.0, delete Gooliya Port Bar Local CA in Keychain Access first, then trust the new one.
+
+### v0.4.0 · 2026-11-30
+- **New:** Every service gets its own `name.localhost` address: custom name first, then project name, then port number.
+- **New:** HTTPS with a local certificate when port 443 is free, plain HTTP on port 80 otherwise. Only connections from your own machine are accepted.
+- **New:** A copy-link button on every row. Duplicate custom names are rejected.
+- **Change:** Docker containers are read from every runtime that can be reached (OrbStack, Docker Desktop, Colima, Podman), with a notice when none responds.
+- **MCP:** The MCP server shares the same scanner, so it supports multiple Docker runtimes too.
 
 ### v0.3.2 · 2026-10-05
 - **Fix:** Docker containers are now detected on OrbStack, Colima, and Podman — not just Docker Desktop. Port Bar reads running containers straight from `docker ps` instead of guessing from the process name.
