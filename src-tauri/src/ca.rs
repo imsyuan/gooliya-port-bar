@@ -2,8 +2,9 @@
 //!
 //! The CA is generated once, persisted under the app data dir (private key
 //! mode 0600), and carries a NameConstraints extension that only permits the
-//! `.localhost` domain — so even a leaked key cannot mint certificates for
-//! real sites. Server certificates are issued on demand per SNI host name.
+//! `.localhost` domain and excludes every IP address — so even a leaked key
+//! cannot mint TLS certificates for real sites. Trust is requested for TLS
+//! only. Server certificates are issued on demand per SNI host name.
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    BasicConstraints, CertificateParams, CidrSubnet, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
     GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose, NameConstraints,
 };
 use rustls::crypto::ring::sign::any_supported_type;
@@ -24,8 +25,11 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use time::OffsetDateTime;
 
-const CA_CERT_FILE: &str = "port-bar-ca.pem";
-const CA_KEY_FILE: &str = "port-bar-ca.key";
+const CA_CERT_FILE: &str = "port-bar-ca-v2.pem";
+const CA_KEY_FILE: &str = "port-bar-ca-v2.key";
+/// The 0.4.0 CA had no IP constraint. It is deleted on start, key first, so
+/// that nothing can be signed with it any more even where it was trusted.
+const OLD_CA_FILES: [&str; 2] = ["port-bar-ca.key", "port-bar-ca.pem"];
 const LEAF_VALIDITY_DAYS: i64 = 30;
 /// Re-issue a cached leaf certificate once it is older than this.
 const LEAF_REFRESH_AFTER: Duration = Duration::from_secs(20 * 24 * 60 * 60);
@@ -57,6 +61,9 @@ impl LocalCa {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let cert_path = dir.join(CA_CERT_FILE);
         let key_path = dir.join(CA_KEY_FILE);
+        for old in OLD_CA_FILES {
+            let _ = fs::remove_file(dir.join(old));
+        }
 
         if let Some(ca) = Self::try_load(&cert_path, &key_path) {
             return Ok(ca);
@@ -87,7 +94,10 @@ impl LocalCa {
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         params.name_constraints = Some(NameConstraints {
             permitted_subtrees: vec![GeneralSubtree::DnsName("localhost".to_string())],
-            excluded_subtrees: vec![],
+            excluded_subtrees: vec![
+                GeneralSubtree::IpAddress(CidrSubnet::V4([0; 4], [0; 4])),
+                GeneralSubtree::IpAddress(CidrSubnet::V6([0; 16], [0; 16])),
+            ],
         });
         let now = OffsetDateTime::now_utc();
         params.not_before = now - time::Duration::days(1);
@@ -214,12 +224,13 @@ pub fn is_trusted(cert_path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Add the CA to the user's login keychain as a trusted root. macOS shows its
+/// Add the CA to the user's login keychain as a root trusted for TLS only (not
+/// for code signing, S/MIME or anything else). macOS shows its
 /// own authorization dialog; a refusal surfaces as `Err`.
 pub fn trust(cert_path: &Path) -> Result<(), String> {
     let keychain = login_keychain().ok_or("HOME is not set")?;
     let out = Command::new("security")
-        .args(["add-trusted-cert", "-r", "trustRoot", "-k"])
+        .args(["add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k"])
         .arg(&keychain)
         .arg(cert_path)
         .output()
@@ -334,6 +345,32 @@ mod tests {
         let name = ServerName::try_from("example.com".to_string()).unwrap();
         let result = verifier(&ca).verify_server_cert(cert.der(), &[], &name, &[], UnixTime::now());
         assert!(result.is_err(), "CA must not validate example.com");
+    }
+
+    #[test]
+    fn test_name_constraint_blocks_ip_addresses() {
+        let ca = LocalCa::load_or_create(&temp_dir("ip")).unwrap();
+        for ip in ["8.8.8.8", "127.0.0.1", "2001:4860:4860::8888"] {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(vec![ip.to_string()]).unwrap();
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let cert = params.signed_by(&key, &ca.issuer).unwrap();
+            let name = ServerName::try_from(ip.to_string()).unwrap();
+            let result = verifier(&ca).verify_server_cert(cert.der(), &[], &name, &[], UnixTime::now());
+            assert!(result.is_err(), "CA must not validate {ip}");
+        }
+    }
+
+    #[test]
+    fn test_old_ca_files_are_deleted() {
+        let dir = temp_dir("old");
+        for old in OLD_CA_FILES {
+            fs::write(dir.join(old), "old").unwrap();
+        }
+        LocalCa::load_or_create(&dir).unwrap();
+        for old in OLD_CA_FILES {
+            assert!(!dir.join(old).exists(), "{old} must be gone");
+        }
     }
 
     #[test]

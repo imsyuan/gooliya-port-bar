@@ -8,7 +8,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { LogicalSize } from '@tauri-apps/api/dpi';
   import { onMount } from 'svelte';
-  import { slugifyHostname, findHostnameConflict, assignHostnames, entryUrl } from '$lib/hostname';
+  import { slugifyHostname, findHostnameConflict, releaseHostname, assignHostnames, entryUrl } from '$lib/hostname';
 
   interface PortEntry {
     port: number;
@@ -266,13 +266,14 @@
     const key = String(port);
     const current = prefs[key] ?? { pinned: false };
     const trimmed = editingValue.trim();
-    if (findHostnameConflict(prefs, key, trimmed) !== null) {
+    const running = new Set(rawPorts.map(p => p.port));
+    if (findHostnameConflict(prefs, key, trimmed, running) !== null) {
       nameError = { port, message: `"${slugifyHostname(trimmed)}.localhost" is already used by another port` };
       editingPort = null;
       return;
     }
     nameError = null;
-    prefs = { ...prefs, [key]: { ...current, custom_name: trimmed || undefined } };
+    prefs = { ...releaseHostname(prefs, key, trimmed, running), [key]: { ...current, custom_name: trimmed || undefined } };
     editingPort = null;
     await savePrefs();
   }

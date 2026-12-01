@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { slugifyHostname, findHostnameConflict, assignHostnames, entryUrl } from './hostname.ts';
+import { slugifyHostname, findHostnameConflict, releaseHostname, assignHostnames, entryUrl } from './hostname.ts';
 
 test('slugifyHostname: plain and mixed-case names', () => {
   assert.equal(slugifyHostname('ainative'), 'ainative');
@@ -26,14 +26,43 @@ test('slugifyHostname: truncates to 63 characters without a trailing dash', () =
 
 test('findHostnameConflict: detects the same hostname on another port', () => {
   const prefs = { '3000': { custom_name: 'ainative' }, '4000': {} };
-  assert.equal(findHostnameConflict(prefs, '4000', 'AINative'), '3000');
+  assert.equal(findHostnameConflict(prefs, '4000', 'AINative', new Set([3000, 4000])), '3000');
 });
 
 test('findHostnameConflict: ignores itself, unnamed ports and empty slugs', () => {
   const prefs = { '3000': { custom_name: 'ainative' } };
-  assert.equal(findHostnameConflict(prefs, '3000', 'ainative'), null);
-  assert.equal(findHostnameConflict(prefs, '4000', 'other'), null);
-  assert.equal(findHostnameConflict(prefs, '4000', '我的專案'), null);
+  const running = new Set([3000, 4000]);
+  assert.equal(findHostnameConflict(prefs, '3000', 'ainative', running), null);
+  assert.equal(findHostnameConflict(prefs, '4000', 'other', running), null);
+  assert.equal(findHostnameConflict(prefs, '4000', '我的專案', running), null);
+});
+
+test('findHostnameConflict: a stopped port does not block its old name', () => {
+  const prefs = { '3001': { custom_name: 'Gooliya-HQ' }, '5173': { custom_name: 'Gooliya-HQ' } };
+  assert.equal(findHostnameConflict(prefs, '4318', 'Gooliya-HQ', new Set([4318])), null);
+  assert.equal(findHostnameConflict(prefs, '4318', 'Gooliya-HQ', new Set([4318, 5173])), '5173');
+});
+
+test('releaseHostname: takes the name from every stopped port and keeps the rest', () => {
+  const prefs = {
+    '3001': { custom_name: 'Gooliya-HQ', pinned: true },
+    '5173': { custom_name: 'gooliya hq', pinned: false },
+    '4318': { custom_name: 'Gooliya-HQ', pinned: true },
+    '3100': { custom_name: 'SHYHOU-HQ', pinned: true },
+  };
+  const next = releaseHostname(prefs, '4318', 'Gooliya-HQ', new Set([4318]));
+  assert.equal(next['3001'].custom_name, undefined);
+  assert.equal(next['3001'].pinned, true);
+  assert.equal(next['5173'].custom_name, undefined);
+  assert.equal(next['4318'].custom_name, 'Gooliya-HQ');
+  assert.equal(next['3100'].custom_name, 'SHYHOU-HQ');
+  assert.equal(prefs['3001'].custom_name, 'Gooliya-HQ', 'input is not mutated');
+  assert.equal(assignHostnames([{ port: 4318 }], next).get(4318), 'gooliya-hq');
+});
+
+test('releaseHostname: clearing a name (empty slug) releases nothing', () => {
+  const prefs = { '3001': { custom_name: 'app' } };
+  assert.equal(releaseHostname(prefs, '4318', '', new Set()), prefs);
 });
 
 test('entryUrl: uses https when the proxy serves 443', () => {

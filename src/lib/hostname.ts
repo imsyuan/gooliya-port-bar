@@ -9,21 +9,42 @@ export function slugifyHostname(name: string): string {
 }
 
 /**
- * Port (as a string key) that already owns the hostname derived from `name`,
- * ignoring `selfKey`. Returns null when the name has no hostname or is free.
+ * Running port (as a string key) that already owns the hostname derived from
+ * `name`, ignoring `selfKey`. Returns null when the name has no hostname or is
+ * free. Stopped ports never conflict: they are not listed, so their name could
+ * not be changed by hand; `releaseHostname` takes it from them instead.
  */
 export function findHostnameConflict(
   prefs: Record<string, { custom_name?: string }>,
   selfKey: string,
   name: string,
+  running: ReadonlySet<number>,
 ): string | null {
   const slug = slugifyHostname(name);
   if (!slug) return null;
   for (const [key, pref] of Object.entries(prefs)) {
-    if (key === selfKey || !pref.custom_name) continue;
+    if (key === selfKey || !pref.custom_name || !running.has(Number(key))) continue;
     if (slugifyHostname(pref.custom_name) === slug) return key;
   }
   return null;
+}
+
+/** Copy of `prefs` in which no stopped port other than `selfKey` holds the hostname of `name`. */
+export function releaseHostname<T extends { custom_name?: string }>(
+  prefs: Record<string, T>,
+  selfKey: string,
+  name: string,
+  running: ReadonlySet<number>,
+): Record<string, T> {
+  const slug = slugifyHostname(name);
+  if (!slug) return prefs;
+  return Object.fromEntries(
+    Object.entries(prefs).map(([key, pref]) =>
+      key !== selfKey && !running.has(Number(key)) && slugifyHostname(pref.custom_name ?? '') === slug
+        ? [key, { ...pref, custom_name: undefined }]
+        : [key, pref],
+    ),
+  );
 }
 
 interface HostnameEntry {
